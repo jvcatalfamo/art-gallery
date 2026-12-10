@@ -13,7 +13,9 @@
   const API = 'https://api.github.com';
   const NEW_TOKEN_URL = 'https://github.com/settings/tokens/new?scopes=gist&description=Art%20gallery%20sync';
 
-  let cfg = null;          // { app, albumsKey, seenKey, onMerged }
+  // { app, albumsKey, seenKey, onMerged, and optionally readSeen/writeSeen/normSeen
+  //   for apps that store seen history in their own format }
+  let cfg = null;
   let syncing = false;
   let again = false;       // a change came in while syncing
   let timer = null;
@@ -27,6 +29,9 @@
   const readJSON = (k, fallback) => {
     try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; }
   };
+  const readSeen = () => cfg.readSeen ? cfg.readSeen() : readJSON(cfg.seenKey, []);
+  const writeSeen = ids => cfg.writeSeen ? cfg.writeSeen(ids) : localStorage.setItem(cfg.seenKey, JSON.stringify(ids));
+  const normSeen = ids => cfg.normSeen ? ids.map(cfg.normSeen) : ids;
 
   async function gh(path, opts = {}) {
     const res = await fetch(API + path, {
@@ -186,25 +191,26 @@
         // No awaits from here to the local write, so a save made meanwhile
         // can't be lost (it either lands before this read or triggers `again`)
         const localAlbums = readJSON(cfg.albumsKey, []);
-        const localSeen = readJSON(cfg.seenKey, []);
+        const localSeen = readSeen();
         let ledger = readJSON(ledgerKey(), null);
         const initial = !ledger;
         if (initial) ledger = emptyLedger();
         recordLocal(ledger, initial ? [] : readJSON(viewKey(), []), localAlbums, initial);
         const merged = remote && remote.ledger ? mergeLedgers(ledger, remote.ledger) : ledger;
         const albums = materialize(merged, localAlbums);
-        const seen = [...new Set([...localSeen, ...((remote && remote.seen) || [])])];
+        const seen = [...new Set([...localSeen, ...normSeen((remote && remote.seen) || [])])];
 
         const albumsJSON = JSON.stringify(albums), ledgerJSON = JSON.stringify(merged);
         const changedHere = albumsJSON !== JSON.stringify(localAlbums) || seen.length !== localSeen.length;
         localStorage.setItem(cfg.albumsKey, albumsJSON);
-        localStorage.setItem(cfg.seenKey, JSON.stringify(seen));
+        writeSeen(seen);
         localStorage.setItem(ledgerKey(), ledgerJSON);
         localStorage.setItem(viewKey(), albumsJSON);
         if (changedHere && cfg.onMerged) cfg.onMerged();
 
         const remoteDiffers = !remote || JSON.stringify(remote.ledger) !== ledgerJSON ||
-          (remote.seen || []).length !== seen.length;
+          (remote.seen || []).length !== seen.length ||
+          (cfg.normSeen && (remote.seen || []).some(id => cfg.normSeen(id) !== id));
         if (remoteDiffers) {
           const res = await gh('/gists/' + id, {
             method: 'PATCH',

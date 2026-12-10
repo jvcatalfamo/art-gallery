@@ -1,6 +1,7 @@
 // Art Gallery App
 
-const STORAGE_KEY = 'artgallery_seen';
+const STORAGE_KEY = 'artgallery_seen'; // old format: JSON array of full image URLs
+const SEEN_KEY = 'artgallery_seen2';   // now: short fingerprints joined by commas (~10x smaller)
 const ALBUMS_KEY = 'artgallery_albums';
 const BACKUP_KEY = 'artgallery_backup_info';
 const SHARDS_DIR = './data/shards/';
@@ -23,9 +24,11 @@ let paintingsMap = {};
 let orderedList = [];
 let currentIndex = 0;
 let seen = new Set();
-// Shown during this visit: Back can return to these. Anything else already
-// in `seen` (earlier visits, another tab or device) is skipped.
+// Paintings shown during this visit: Back can return to these. Anything else
+// already in `seen` (earlier visits, another tab or device, or another copy of
+// the same picture) is skipped.
 const shownThisVisit = new Set();
+let storageWarned = false;
 let waitingForMore = false; // ran out of unseen paintings before the rest loaded
 
 // Albums: { id: string, name: string, artworks: number[] }
@@ -93,10 +96,13 @@ async function init() {
   if (window.Sync) Sync.init({
     app: 'art',
     albumsKey: ALBUMS_KEY,
-    seenKey: STORAGE_KEY,
+    seenKey: SEEN_KEY,
+    readSeen: readSeenStore,
+    writeSeen: writeSeenStore,
+    normSeen: normSeenId,
     onMerged: () => {
       refreshAlbums();
-      try { seen = new Set(JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')); } catch (e) {}
+      seen = new Set(readSeenStore());
       if (albumsView.classList.contains('active')) renderAlbumsList();
       if (albumDetailView.classList.contains('active')) renderAlbumDetail();
       if (!savePanel.classList.contains('hidden')) renderAlbumCheckboxes();
@@ -108,9 +114,16 @@ async function init() {
 // Load paintings in small pieces: show the first painting as soon as ONE
 // piece arrives (instead of waiting minutes for the whole 220k list), then
 // fill in the rest in the background
+function unpackUrl(s) {
+  return s[0] === '~' ? 'https://uploads' + s.slice(1) + '!Large.jpg' : s;
+}
+
 function unpackPainting(row) {
-  const img = row[0][0] === '~' ? 'https://uploads' + row[0].slice(1) + '!Large.jpg' : row[0];
-  return { image: img, title: row[1], artistName: row[2], completitionYear: row[3], contentId: row[4] };
+  const p = { image: unpackUrl(row[0]), title: row[1], artistName: row[2], completitionYear: row[3], contentId: row[4] };
+  // Another upload of a picture that's already in the collection: it shares
+  // that picture's seen-status so it never shows up as new
+  if (row[5]) p.copyOf = unpackUrl(row[5]);
+  return p;
 }
 
 async function fetchJSON(url, tries = 3) {
@@ -128,12 +141,19 @@ async function fetchJSON(url, tries = 3) {
 
 function addPaintings(rows) {
   const added = [];
+  let carried = false;
   for (const row of rows) {
     const p = unpackPainting(row);
     paintings.push(p);
     paintingsMap[getPaintingId(p)] = p;
     added.push(p);
+    // Seen this copy before it was linked to its original: count the original as seen
+    if (p.copyOf && !seen.has(seenId(p)) && seen.has(seenHash(getPaintingId(p)))) {
+      seen.add(seenId(p));
+      carried = true;
+    }
   }
+  if (carried) saveSeen();
   return added;
 }
 
@@ -162,7 +182,8 @@ async function loadRestInBackground(pieces) {
       try {
         const added = addPaintings(await fetchJSON(SHARDS_DIR + 'art-' + n + '.json'));
         // Mix the new arrivals into what's still ahead (never what you've passed)
-        const ahead = orderedList.slice(currentIndex + 1 + 5); // keep the 5 preloaded next
+        // (re-checked: a copy in this piece may have just marked one of them seen)
+        const ahead = orderedList.slice(currentIndex + 1 + 5).filter(isUnseen); // keep the 5 preloaded next
         orderedList = [...orderedList.slice(0, currentIndex + 1 + 5), ...shuffle([...ahead, ...added.filter(isUnseen)])];
         if (waitingForMore && orderedList[currentIndex]) { waitingForMore = false; showCurrentArtwork(); }
       } catch (e) {
@@ -188,13 +209,13 @@ function applySort() {
 }
 
 function isUnseen(p) {
-  return !seen.has(getPaintingId(p));
+  return !seen.has(seenId(p));
 }
 
-// Seen before this visit (Back still revisits what you saw this time)
+// Already seen, and not shown this visit (Back still revisits what you saw
+// this time). Also catches a second copy of a picture shown this visit.
 function seenBefore(p) {
-  const id = getPaintingId(p);
-  return seen.has(id) && !shownThisVisit.has(id);
+  return seen.has(seenId(p)) && !shownThisVisit.has(p);
 }
 
 function shuffle(arr) {
@@ -259,6 +280,33 @@ function getPaintingId(painting) {
   // For placeholders or missing images, use contentId
   // Add prefix to avoid collision with image URLs
   return 'id:' + painting.contentId;
+}
+
+// Seen history stores a short fingerprint of each painting's id instead of the
+// full ~100-character URL, so it never fills the browser's storage (the old
+// list hit Chrome's limit at ~52,000 paintings). 53-bit hash: with 220k
+// paintings the chance of any two colliding is about 1 in 300,000.
+function seenHash(str) {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+// Old backups and synced data hold full ids (URLs or "id:123"); fingerprints never contain ":" or "/"
+function normSeenId(id) {
+  return /[:\/]/.test(id) ? seenHash(id) : id;
+}
+
+// Copies of one picture share a seen id, so seeing either counts for both
+function seenId(p) {
+  if (!p._sid) p._sid = seenHash(p.copyOf || getPaintingId(p));
+  return p._sid;
 }
 
 // Zoom functionality
@@ -455,8 +503,8 @@ function showCurrentArtwork() {
     if (getCurrentPainting() !== painting) return; // user already moved on
     consecutiveFailures = 0;
     // Only count it as seen once it actually showed up
-    seen.add(getPaintingId(painting));
-    shownThisVisit.add(getPaintingId(painting));
+    seen.add(seenId(painting));
+    shownThisVisit.add(painting);
     saveSeen();
     artworkImg.dataset.full = cleanImageUrl(painting.image);
     artworkImg.src = url;
@@ -514,8 +562,12 @@ function next() {
 
 function prev() {
   resetZoom();
-  if (currentIndex === 0) return; // nothing earlier this visit
-  currentIndex--;
+  // Only step back onto paintings actually shown this visit (not ones skipped
+  // as already seen, like a second copy of a picture)
+  let i = currentIndex - 1;
+  while (i >= 0 && !shownThisVisit.has(orderedList[i])) i--;
+  if (i < 0) return; // nothing earlier this visit
+  currentIndex = i;
   showCurrentArtwork();
 }
 
@@ -1104,7 +1156,13 @@ function addNewAlbum() {
 // Render stats
 function renderStats() {
   const total = totalPaintings || paintings.length;
-  const seenCount = seen.size;
+  // Once everything has loaded, count pictures (copies once) rather than raw
+  // history entries, which can include ids that are no longer in the collection
+  let seenCount = seen.size;
+  if (allLoaded) {
+    seenCount = 0;
+    for (const p of paintings) if (!p.copyOf && seen.has(seenId(p))) seenCount++;
+  }
   const percent = total > 0 ? (seenCount / total * 100).toFixed(1) : 0;
 
   document.getElementById('overall-fill').style.width = `${percent}%`;
@@ -1114,10 +1172,11 @@ function renderStats() {
   // By artist - only show artists where you've seen at least one, sorted by seen count
   const artistStats = {};
   for (const painting of paintings) {
+    if (painting.copyOf) continue; // count each picture once
     const artist = painting.artistName || 'Unknown';
     if (!artistStats[artist]) artistStats[artist] = { total: 0, seen: 0 };
     artistStats[artist].total++;
-    if (seen.has(getPaintingId(painting))) artistStats[artist].seen++;
+    if (seen.has(seenId(painting))) artistStats[artist].seen++;
   }
 
   // Filter to only artists with seen > 0, sort by seen count descending
@@ -1144,47 +1203,57 @@ function renderStats() {
 }
 
 // LocalStorage
+function readSeenStore() {
+  const v = localStorage.getItem(SEEN_KEY);
+  return v ? v.split(',').filter(Boolean) : [];
+}
+
+function writeSeenStore(ids) {
+  localStorage.setItem(SEEN_KEY, ids.join(','));
+}
+
 function loadSeen() {
   try {
-    const data = localStorage.getItem(STORAGE_KEY);
-    if (data) {
-      const loadedIds = JSON.parse(data);
-      seen = new Set(loadedIds);
-
-      // Migrate: remove placeholder URLs from seen set
-      // These were incorrectly matching multiple paintings
-      let migrated = false;
-      for (const placeholder of PLACEHOLDER_IMAGES) {
-        if (seen.has(placeholder)) {
-          seen.delete(placeholder);
-          migrated = true;
-          console.log(`Migrated: removed placeholder URL from seen set`);
-        }
+    seen = new Set(readSeenStore());
+    // One-time move from the old full-URL list (also picks up anything an
+    // old open tab wrote there). Order is kept.
+    const old = localStorage.getItem(STORAGE_KEY);
+    if (old) {
+      for (const id of JSON.parse(old)) {
+        if (!PLACEHOLDER_IMAGES.has(id)) seen.add(seenHash(id));
       }
-
-      if (migrated) {
-        saveSeen(true);
-      }
-
-      console.log(`Loaded ${seen.size} seen artworks`);
+      writeSeenStore([...seen]);              // write the new list first...
+      localStorage.removeItem(STORAGE_KEY);   // ...then drop the old one
+      console.log('Moved seen history to the compact format');
     }
+    console.log(`Loaded ${seen.size} seen artworks`);
   } catch (e) {
     console.error('Failed to load seen data:', e);
   }
 }
 
-// replace=true writes exactly this set (Start Over, migrations); otherwise
-// merge with what other tabs have stored instead of overwriting it
+// replace=true writes exactly this set (Start Over); otherwise merge with
+// what other tabs have stored instead of overwriting it
 function saveSeen(replace = false) {
   try {
-    if (!replace) {
-      const stored = localStorage.getItem(STORAGE_KEY);
-      if (stored) for (const id of JSON.parse(stored)) seen.add(id);
-    }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify([...seen]));
+    if (!replace) for (const id of readSeenStore()) seen.add(id);
+    writeSeenStore([...seen]);
   } catch (e) {
     console.error('Failed to save seen data:', e);
+    warnStorage();
   }
+}
+
+// Never fail silently: if the browser refuses to save, say so once per visit
+function warnStorage() {
+  if (storageWarned) return;
+  storageWarned = true;
+  const bar = document.createElement('div');
+  bar.id = 'storage-warning';
+  bar.textContent = 'Your browser’s storage for this site is full, so new views aren’t being saved. Export a backup from Progress.';
+  bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:9999;padding:12px 16px;background:#7a1f1f;color:#fff;font:14px/1.4 system-ui,sans-serif;text-align:center;cursor:pointer';
+  bar.addEventListener('click', () => bar.remove());
+  document.body.appendChild(bar);
 }
 
 // Re-read albums from storage so another tab's saves are never overwritten
@@ -1227,18 +1296,10 @@ function saveAlbums() {
   try {
     localStorage.setItem(ALBUMS_KEY, data);
   } catch (e) {
-    // Storage full: the seen-history is the big, replaceable part. Drop its
-    // oldest half so the albums (irreplaceable) still save.
-    try {
-      const ids = [...seen];
-      seen = new Set(ids.slice(Math.floor(ids.length / 2)));
-      localStorage.setItem(STORAGE_KEY, JSON.stringify([...seen]));
-      localStorage.setItem(ALBUMS_KEY, data);
-    } catch (e2) {
-      console.error('Failed to save albums:', e2);
-      alert('Failed to save! ' + e2.message + '\nExport a backup from the Progress screen now.');
-      return;
-    }
+    // Never delete history to make room: just say so loudly
+    console.error('Failed to save albums:', e);
+    alert('Failed to save! ' + e.message + '\nExport a backup from the Progress screen now.');
+    return;
   }
   checkBackupReminder();
   if (window.Sync) Sync.changed();
@@ -1306,9 +1367,10 @@ function snoozeBackupReminder() {
 async function exportData() {
   refreshAlbums();
   const data = {
-    version: 1,
+    version: 2,
     type: 'art',
     exportDate: new Date().toISOString(),
+    seenFormat: 'hash53', // fingerprints of the image URL (see seenHash in art.js)
     seen: [...seen],
     albums: albums
   };
@@ -1368,7 +1430,7 @@ function importData(file) {
       let added = 0;
 
       if (data.seen && Array.isArray(data.seen)) {
-        for (const id of data.seen) seen.add(id);
+        for (const id of data.seen) if (typeof id === 'string') seen.add(normSeenId(id));
         saveSeen();
       }
 
