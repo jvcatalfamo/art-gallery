@@ -48,3 +48,34 @@
   padding: 2px 0;
   outline: none;
 }
+
+/* Save panel: with many albums it grew past the top of the screen. Cap it to
+   the space above its bottom anchor and let the list scroll (subtle bar). */
+#save-panel {
+  max-height: calc(100vh - 140px - 12px);
+  max-height: calc(100dvh - 140px - 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+}
+#save-panel::-webkit-scrollbar { width: 4px; }
+#save-panel::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 2px; }
+
+/* Text: half as fuzzy (blur and glow radius halved from styles.css) */
+.orb-label { filter: blur(0.2px); text-shadow: 0 0 4px rgba(255, 255, 255, 0.3); }
+.orb-link:hover .orb-label { text-shadow: 0 0 6px rgba(255, 255, 255, 0.5); }
+#loading, #album-loading,
+#artist, #album-art-artist,
+#year, #album-art-year,
+.breath-text,
+#complete-msg p, #album-empty p,
+.album-item .album-name,
+.modal-header h2 { filter: blur(0.15px); }
+#style, #ai-text, #album-note-display, .artist-row .artist-name { filter: blur(0.1px); }
+#title, #album-art-title { filter: blur(0.15px); text-shadow: 0 0 3px rgba(255, 255, 255, 0.2); }
+#album-checkboxes label { filter: blur(0.15px); text-shadow: 0 0 2.5px rgba(255, 255, 255, 0.12); }
+#album-checkboxes label:hover { text-shadow: 0 0 4px rgba(255, 255, 255, 0.2); }
+#albums-header h1, #album-detail-header h1,
+#stats-header h1 { filter: blur(0.15px); text-shadow: 0 0 4px rgba(255, 255, 255, 0.2); }
+#poem-text, #album-poem-text { filter: blur(0.1px); text-shadow: 0 0 4px rgba(255, 255, 255, 0.1); }
